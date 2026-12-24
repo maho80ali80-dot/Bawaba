@@ -1,1 +1,216 @@
-index.html
+<!doctype html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>بوابة العمارة</title>
+<style>
+:root{color-scheme:light dark}
+body{font:16px/1.7 Tahoma,sans-serif;max-width:560px;margin:auto;padding:14px}
+input,select,button{font:inherit;width:100%;box-sizing:border-box;padding:9px;margin:4px 0;border:1px solid #8886;border-radius:8px}
+button{cursor:pointer;font-weight:bold}
+nav{display:flex;gap:6px}
+.r{border-bottom:1px solid #8886;padding:8px 0}
+.r button{width:auto;margin-inline-end:6px;padding:3px 10px}
+#result{padding:14px;border-radius:12px;border:4px solid}
+#qr{background:#fff;padding:14px;width:max-content;margin:auto}
+video,img{max-width:100%}
+[hidden]{display:none!important}
+</style></head><body>
+<h2>بوابة العمارة</h2>
+<div id="login"><input id="email" type="email" placeholder="الإيميل"><input id="pw" type="password" placeholder="الباسورد"><button id="in">دخول</button></div>
+<p id="msg"></p>
+<main id="app" hidden>
+<nav><button data-t="gate">البوابة</button><button data-t="admin">الإدارة</button><button data-t="log">السجل</button><button id="out">خروج</button></nav>
+<section id="gate"><button id="cam">امسح بالكاميرا</button><video id="vid" playsinline hidden></video>
+<input id="code" inputmode="numeric" placeholder="أو اكتب رقم الكود"><button id="go">تحقق</button><div id="result" hidden></div></section>
+<section id="admin" hidden>
+<label>رفع إكسل: الاسم، النوع، الشقة، العربية، من، إلى، البطاقة، المرافقين، التليفون<input id="file" type="file" accept=".xlsx,.xls,.csv"></label>
+<form id="add">
+<select id="type"><option>مالك</option><option>مستأجر</option><option>شغالة</option><option>سواق</option><option>ضيف</option><option>دليفري</option></select>
+<input id="name" placeholder="الاسم" required><input id="flat" placeholder="رقم الشقة" required>
+<input id="phone" type="tel" placeholder="التليفون"><input id="idn" placeholder="رقم البطاقة أو الباسبور"><input id="more" placeholder="المرافقين"><input id="car" placeholder="العربية">
+<label>من<input id="from" type="datetime-local"></label><label>إلى<input id="to" type="datetime-local"></label>
+<label>مدة الضيف<select id="hours"><option value="24">24 ساعة</option><option value="12">12 ساعة</option></select></label>
+<label>صورة البطاقة (للإدارة)<input id="photo" type="file" accept="image/*"></label>
+<button>سجّل</button></form>
+<input id="fflat" placeholder="رقم الشقة"><button id="fixed">اعمل أكواد الشقة (دليفري وضيوف)</button>
+<div id="card" hidden><div id="qr"></div><p id="cap"></p></div>
+<input id="q" placeholder="دوّر بالاسم أو الشقة"><div id="people"></div></section>
+<section id="log" hidden><button id="inside">المتواجدين دلوقتي / الكل</button><button id="xlog">نزّل السجل إكسل</button><div id="moves"></div></section>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script>
+const sb=supabase.createClient('https://ziwmekvfuuwhxzonbqjg.supabase.co','sb_publishable_hBlXqdaylQVxCMvj7u9hJg_RQq593qZ');
+const $=i=>document.getElementById(i),say=t=>$('msg').textContent=t;
+let role,people=[],moves=[],onlyIn=false;
+const run=async q=>{const {data,error}=await q;if(error){say('خطأ: '+error.message);throw error}return data};
+function el(tag,text,parent){const e=document.createElement(tag);e.textContent=text;parent&&parent.appendChild(e);return e}
+const btn=(t,p,f)=>{const b=el('button',t,p);b.type='button';b.onclick=async()=>{b.disabled=true;try{await f(b)}finally{b.disabled=false}};return b};
+const fmt=d=>d?new Date(d).toLocaleString('ar-EG'):'';
+const iso=v=>v?new Date(v).toISOString():null;
+const newCode=()=>String(100000+crypto.getRandomValues(new Uint32Array(1))[0]%900000);
+const month=()=>new Date().getFullYear()+'-'+(new Date().getMonth()+1);
+const expired=p=>p.ends_at&&new Date(p.ends_at)<new Date();
+const notYet=p=>p.starts_at&&new Date(p.starts_at)>new Date();
+const rented=(list,flat)=>list.some(x=>x.type==='مستأجر'&&x.flat===flat&&!x.banned&&!expired(x)&&!notYet(x));
+
+async function upload(file){
+  const b=await createImageBitmap(file),s=Math.min(1,900/Math.max(b.width,b.height)),c=document.createElement('canvas');
+  c.width=b.width*s;c.height=b.height*s;c.getContext('2d').drawImage(b,0,0,c.width,c.height);
+  const blob=await new Promise(r=>c.toBlob(r,'image/jpeg',.7)),path=crypto.randomUUID()+'.jpg';
+  await run(sb.storage.from('ids').upload(path,blob,{contentType:'image/jpeg'}));return path;
+}
+async function showPhoto(path,parent){const d=await run(sb.storage.from('ids').createSignedUrl(path,60));el('img','',parent).src=d.signedUrl}
+
+async function load(){
+  people=await run(sb.from('people').select(role==='admin'?'*,private_info(*)':'*').order('flat'));
+  moves=await run(sb.from('moves').select('*').order('in_at',{ascending:false}).limit(1000));
+  render();
+}
+async function rotate(){
+  for(const p of people){
+    const monthly=p.fixed?p.type==='دليفري':!p.ends_at&&['مالك','شغالة','سواق'].includes(p.type);
+    if(monthly&&p.code_month!==month())await run(sb.from('people').update(p.code_month?{code:newCode(),code_month:month()}:{code_month:month()}).eq('id',p.id));
+  }
+}
+function showQR(p){$('card').hidden=false;$('qr').textContent='';new QRCode($('qr'),{text:p.code,width:200,height:200});$('cap').textContent=p.name+'، شقة '+p.flat+'، كود '+p.code;$('card').scrollIntoView()}
+
+function render(){
+  const list=$('people');list.textContent='';
+  if(role==='admin')people.filter(p=>(p.name+' '+p.flat).includes($('q').value)).forEach(p=>{
+    const i=p.private_info||{},r=el('div','',list);r.className='r';
+    el('div',[p.name+' ('+p.type+')','شقة '+p.flat,i.phone,i.id_number,p.ends_at&&'حتى '+fmt(p.ends_at),'كود '+p.code].filter(Boolean).join('، '),r);
+    btn('QR',r,()=>showQR(p));
+    btn(p.banned?'❌ ممنوع':'✅ مسموح',r,async()=>{await run(sb.from('people').update({banned:!p.banned}).eq('id',p.id));await load()});
+    btn('غيّر الكود',r,async()=>{const code=newCode();await run(sb.from('people').update({code}).eq('id',p.id));await load();showQR({...p,code})});
+    if(i.id_photo_path)btn('البطاقة',r,()=>showPhoto(i.id_photo_path,r));
+    let sure=false;
+    btn('إلغاء',r,async b=>{if(!sure){sure=true;b.textContent='تأكيد الإلغاء';return}
+      if(i.id_photo_path)await run(sb.storage.from('ids').remove([i.id_photo_path]));
+      await run(sb.from('people').delete().eq('id',p.id));await load()});
+  });
+  const m=$('moves');m.textContent='';
+  moves.filter(x=>!onlyIn||!x.out_at).forEach(x=>{
+    const r=el('div','',m);r.className='r';
+    const late=x.type==='دليفري'&&new Date(x.out_at||Date.now())-new Date(x.in_at)>36e5;
+    el('div',x.visitor_name+' ('+x.type+')، شقة '+x.flat+'، دخل '+fmt(x.in_at)+(x.out_at?'، خرج '+fmt(x.out_at):'')+(late?' ⚠️ عدّى الساعة':''),r);
+    if(!x.out_at)btn('خرج',r,()=>leave(x.id));
+    if(role==='admin'&&x.id_photo_path)btn('البطاقة',r,()=>showPhoto(x.id_photo_path,r));
+  });
+}
+async function leave(id){await run(sb.from('moves').update({out_at:new Date().toISOString()}).eq('id',id));await load()}
+
+async function check(code){
+  const box=$('result');box.hidden=false;box.textContent='';say('');
+  await load();
+  const p=people.find(x=>x.code===code.trim());
+  const open=p&&!p.fixed&&moves.find(x=>x.person_id===p.id&&!x.out_at);
+  const why=!p?'كود غير مسجل أو اتغير':open?'':p.banned?'ممنوع من الإدارة':expired(p)?'التصريح منتهي':notYet(p)?'التصريح لسه ما بدأش':p.fixed&&p.type==='ضيف'&&rented(people,p.flat)?'الشقة مؤجرة، محتاج كود يومي':'';
+  box.style.borderColor=why?'#c0392b':'#1e8449';
+  el('h3',why?'❌ غير مسموح':'✅ مسموح',box);
+  if(why){el('div',why,box);return}
+  el('div',p.name+' ('+p.type+')، شقة '+p.flat+(p.car?'، عربية '+p.car:''),box);
+  const done=async()=>{await load();box.textContent='تم التسجيل';$('code').value=''};
+  if(open){btn('سجّل خروج',box,async()=>{await leave(open.id);await done()});return}
+  if(p.type==='مالك')return;
+  let n,t,f;
+  if(p.fixed){n=el('input','',box);n.placeholder='اسم الزائر';t=el('input','',box);t.placeholder='تليفون الزائر';t.type='tel'}
+  if(p.type==='دليفري'||(p.type==='ضيف'&&rented(people,p.flat))){f=el('input','',el('label','صور البطاقة',box));f.type='file';f.accept='image/*';f.capture='environment'}
+  btn('سجّل دخول',box,async()=>{
+    if(f&&!f.files[0]){say('صور البطاقة الأول');return}
+    const id_photo_path=f?await upload(f.files[0]):null;
+    await run(sb.from('moves').insert({person_id:p.id,visitor_name:(n&&n.value)||p.name,type:p.type,flat:p.flat,visitor_phone:t?t.value:null,id_photo_path}));
+    await done();
+  });
+}
+
+async function addPerson(v,info){
+  const hours=v.type==='دليفري'?1:v.type==='ضيف'?+$('hours').value:0;
+  if(!v.ends_at&&['شغالة','سواق'].includes(v.type)){
+    const tenant=people.find(x=>x.type==='مستأجر'&&x.flat===v.flat&&!expired(x));
+    if(tenant){v.ends_at=tenant.ends_at;v.starts_at=v.starts_at||tenant.starts_at}
+  }
+  if(!v.ends_at&&hours)v.ends_at=new Date(Math.max(Date.now(),new Date(v.starts_at||0))+hours*36e5).toISOString();
+  if(!v.ends_at&&v.type==='مستأجر')throw new Error('المستأجر لازم له تاريخ "إلى"');
+  const row=await run(sb.from('people').insert({...v,code:newCode(),code_month:month()}).select().single());
+  if(info)await run(sb.from('private_info').insert({person_id:row.id,...info}));
+  people.push(row);return row;
+}
+$('add').onsubmit=async e=>{
+  e.preventDefault();const b=e.submitter;b.disabled=true;
+  try{
+    const file=$('photo').files[0];
+    const row=await addPerson({type:$('type').value,name:$('name').value.trim(),flat:$('flat').value.trim(),car:$('car').value,starts_at:iso($('from').value),ends_at:iso($('to').value)},
+      {phone:$('phone').value,id_number:$('idn').value,companions:$('more').value,id_photo_path:file?await upload(file):null});
+    e.target.reset();say('اتسجل');await load();showQR(row);
+  }catch(x){say(x.message)}finally{b.disabled=false}
+};
+$('fixed').onclick=async()=>{
+  const flat=$('fflat').value.trim();if(!flat)return say('اكتب رقم الشقة');
+  for(const type of rented(people,flat)?['دليفري']:['دليفري','ضيف'])
+    if(!people.some(p=>p.fixed&&p.flat===flat&&p.type===type))
+      await run(sb.from('people').insert({type,flat,name:'كود ثابت',fixed:true,code:newCode(),code_month:month()}));
+  $('q').value=flat;await load();say('الأكواد جاهزة في القائمة');
+};
+$('file').onchange=async e=>{
+  const bad=[];let n=0;
+  const wb=XLSX.read(await e.target.files[0].arrayBuffer(),{cellDates:true,codepage:65001});
+  const rows=XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]],{header:1,defval:''}).slice(1);
+  const date=(v,time)=>{
+    if(!v)return null;
+    if(v instanceof Date){const d=new Date(+v+6e4);return new Date(d.getFullYear(),d.getMonth(),d.getDate(),...time).toISOString()}
+    const m=String(v).trim().match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})$/);
+    if(!m)throw new Error('تاريخ غلط');
+    return new Date(m[3],m[2]-1,m[1],...time).toISOString();
+  };
+  for(const [i,r] of rows.entries()){
+    if(!r.join('').trim())continue;
+    try{
+      const [name,type,flat,car,a,b,id_number,companions,phone]=r.map(x=>x instanceof Date?x:String(x).trim());
+      if(!name||!flat||people.some(p=>p.name===name&&p.flat===flat&&!expired(p)))throw 0;
+      await addPerson({name,type,flat,car,starts_at:date(a,[0,0]),ends_at:date(b,[23,59])},{id_number,companions,phone});n++;
+    }catch(x){bad.push(i+2)}
+  }
+  e.target.value='';await load();say('اتسجل '+n+(bad.length?'. راجع الصفوف: '+bad.join('، '):''));
+};
+$('xlog').onclick=()=>{
+  const wb=XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(moves.map(x=>({'الشقة':x.flat,'الاسم':x.visitor_name,'النوع':x.type,'التليفون':x.visitor_phone||'','الدخول':fmt(x.in_at),'الخروج':fmt(x.out_at)}))),'السجل');
+  wb.Workbook={Views:[{RTL:true}]};XLSX.writeFile(wb,'سجل_البوابة.xlsx');
+};
+$('inside').onclick=()=>{onlyIn=!onlyIn;render()};
+$('q').oninput=render;
+let stream;
+function stop(){stream&&stream.getTracks().forEach(t=>t.stop());stream=null;$('vid').hidden=true}
+$('cam').onclick=async()=>{
+  if(stream)return stop();
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}});
+    const v=$('vid'),c=document.createElement('canvas'),x=c.getContext('2d',{willReadFrequently:true});
+    v.srcObject=stream;v.hidden=false;await v.play();
+    (function scan(){
+      if(!stream)return;
+      if(v.videoWidth){c.width=v.videoWidth;c.height=v.videoHeight;x.drawImage(v,0,0);
+        const q=jsQR(x.getImageData(0,0,c.width,c.height).data,c.width,c.height);
+        if(q&&q.data){stop();check(q.data);return}}
+      requestAnimationFrame(scan);
+    })();
+  }catch(e){stop();say('الكاميرا مش متاحة، اكتب رقم الكود')}
+};
+$('go').onclick=()=>check($('code').value);
+function tab(t){stop();document.querySelectorAll('section').forEach(s=>s.hidden=s.id!==t)}
+document.querySelectorAll('[data-t]').forEach(b=>b.onclick=()=>tab(b.dataset.t));
+async function start(){
+  const {data:{session}}=await sb.auth.getSession();if(!session)return;
+  const me=await run(sb.from('profiles').select('role').eq('id',session.user.id).maybeSingle());
+  if(!me){say('الحساب ده ملوش صلاحية');return}
+  role=me.role;$('login').hidden=true;$('app').hidden=false;
+  document.querySelector('[data-t=admin]').hidden=role!=='admin';
+  await load();if(role==='admin'){await rotate();await load()}
+}
+$('in').onclick=async()=>{const {error}=await sb.auth.signInWithPassword({email:$('email').value.trim(),password:$('pw').value});if(error)return say('الإيميل أو الباسورد غلط');say('');start()};
+$('out').onclick=async()=>{stop();await sb.auth.signOut();location.reload()};
+start();
+</script></body></html>
+
